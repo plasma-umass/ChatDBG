@@ -141,6 +141,15 @@ Then regenerate the gdbinit line using the same Python.
 
 ## Usage
 
+
+### Security
+
+The safest way to run ChatDBG with untrusted models, untrusted sources, or untrusted prompts is sandboxed!
+By default, ChatDBG will do a best-effort to block commands that could be used in a potentially harmful way.
+To let the LLM take full control of the debugger, use the `--unsafe` configuration flag.
+THe `--unsafe` configuration flag is only recommended when running within a sandbox or container such as Docker.
+
+
 ### Debugging Python
 
 To use ChatDBG to debug Python programs, simply run your Python script as follows:

@@ -5,6 +5,7 @@ import inspect
 import linecache
 import os
 import pydoc
+import re
 import sys
 import textwrap
 import traceback
@@ -253,15 +254,15 @@ class ChatDBG(ChatDBGSuper):
         """
         return super().error(str(msg).expandtabs())
 
-    def _capture_onecmd(self, line):
+    def _capture_command(self, handler, arg):
         """
-        Run one Pdb command, but capture and return stdout.
+        Capture debugger output without changing the interactive repeat command.
         """
         stdout = self.stdout
         lastcmd = self.lastcmd
         try:
             self.stdout = StringIO()
-            super().onecmd(line)
+            handler(arg)
             result = self.stdout.getvalue().rstrip()
             result = strip_ansi(result)
             return result
@@ -326,7 +327,10 @@ class ChatDBG(ChatDBGSuper):
         try:
             obj = self._getval(arg)
             if obj.__doc__ != None:
-                pydoc.doc(obj, output=self.stdout)
+                # pydoc interprets string values as module paths to import.
+                pydoc.doc(
+                    type(obj) if isinstance(obj, str) else obj, output=self.stdout
+                )
             else:
                 self.message(f"No documentation is available.")
         except NameError:
@@ -338,24 +342,30 @@ class ChatDBG(ChatDBGSuper):
         Print the pydoc string (and source code, if available) for a name.
         """
 
+        if not chatdbg_config.unsafe and not all(
+            part.isidentifier() for part in arg.split(".")
+        ):
+            self.error("info requires a name or dotted name.")
+            return
+        evaluate = eval if chatdbg_config.unsafe else sandbox_eval
         try:
             # try both given and unqualified form incase LLM biffs
             args_to_try = [arg, arg.split(".")[-1]]
             obj = None
             for x in args_to_try:
                 try:
-                    obj = eval(x, self.curframe.f_globals, self.curframe_locals)
+                    obj = evaluate(x, self.curframe.f_globals, self.curframe_locals)
                     break  # found something so we're good
                 except Exception:
                     # fail silently, try the next name
                     pass
 
-            if obj == None:
+            if obj is None and chatdbg_config.unsafe:
                 # try again, using pydoc's logic...
                 obj = pydoc.locate(arg)
 
             # didn't find anything
-            if obj == None:
+            if obj is None:
                 self.message(f"No name `{arg}` is visible in the current frame.")
             elif isinstance(obj, types.BuiltinFunctionType) or isinstance(
                 obj, types.BuiltinMethodType
@@ -648,7 +658,7 @@ class ChatDBG(ChatDBGSuper):
         """
         {
             "name": "info",
-            "description": "Call the `info` function to get the documentation and source code for any variable, function, package, class, method reference, field reference, or dotted reference visible in the current frame.  Examples include: n, e.n where e is an expression, and t.n where t is a type. Unless it is from a common, widely-used library, you MUST call `info` exactly once on any symbol that is referenced in code leading up to the error.",
+            "description": "Call the `info` function to get the documentation and source code for any variable, function, package, class, method reference, field reference, or dotted reference visible in the current frame.  Pass a name or dotted name such as n, obj.field, or Type.method. Unless it is from a common, widely-used library, you MUST call `info` exactly once on any symbol that is referenced in code leading up to the error.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -662,14 +672,14 @@ class ChatDBG(ChatDBGSuper):
         }
         """
         command = f"info {value}"
-        result = self._capture_onecmd(command)
+        result = self._capture_command(self.do_info, value)
         return command, truncate_proportionally(result, top_proportion=1)
 
     def debug(self, command):
         """
         {
             "name": "debug",
-            "description": "Call the `debug` function to run Pdb debugger commands on the stopped program. You may call the `pdb` function to run the following commands: `bt`, `up`, `down`, `p expression`, `list`.  Call `debug` to print any variable value or expression that you believe may contribute to the error.",
+            "description": "Call the `debug` function to run Pdb debugger commands on the stopped program. Available inspection commands are `bt`/`where`, `up`, `down`, `p expression`, `pp expression`, and `list`/`ll`.  Call `debug` to print any variable value or expression that you believe may contribute to the error.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -682,13 +692,37 @@ class ChatDBG(ChatDBGSuper):
             }
         }
         """
-        cmd = command if command != "list" else "ll"
-        # old_curframe = self.curframe
-        result = self._capture_onecmd(cmd)
+        name, arg, _ = self.parseline(command)
+        if name == "config":
+            return command, "*** Only the user can configure ChatDBG."
 
-        # help the LLM know where it is...
-        # if old_curframe != self.curframe:
-        #     result += strip_color(self._stack_prompt())
+        if chatdbg_config.unsafe:
+            result = self._capture_command(super().onecmd, command)
+        else:
+            if name not in (
+                "p",
+                "pp",
+                "up",
+                "down",
+                "bt",
+                "where",
+                "l",
+                "list",
+                "longlist",
+                "ll",
+            ):
+                return command, "*** Command unavailable in safe mode."
+            if len(command.splitlines()) != 1 or ";;" in command:
+                return command, "*** Expected a single inspection command."
+            if (
+                name in ("list", "l")
+                and arg
+                and not re.fullmatch(r"\.|\d+(, *\d+)?", arg)
+            ):
+                return command, "*** Expected a line number, range, or dot."
+            if name in ("longlist", "ll") and arg:
+                return command, "*** ll takes no argument."
+            result = self._capture_command(getattr(self, "do_" + name), arg)
 
         return command, truncate_proportionally(result, maxlen=8000, top_proportion=0.9)
 
@@ -710,5 +744,5 @@ class ChatDBG(ChatDBGSuper):
         }
         """
         command = f"slice {name}"
-        result = self._capture_onecmd(command)
+        result = self._capture_command(self.do_slice, name)
         return command, truncate_proportionally(result, top_proportion=0.5)

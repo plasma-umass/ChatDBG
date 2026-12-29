@@ -34,6 +34,7 @@ class SandboxTransformer(ast.NodeTransformer):
     """
 
     def visit_Call(self, node):
+        self.generic_visit(node)
         new_node = ast.Call(
             func=ast.Name(id="_sandboxed_call", ctx=ast.Load()),
             args=[node.func] + node.args,
